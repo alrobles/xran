@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::dcf::ensure_package_allowed;
+use crate::native_s2::process_s2_native_tarball;
 use crate::store::{
     MAX_PUBLISH_BYTES, RegistryPackageVersion, RegistryStore, inspect_tarball, write_atomic_bytes,
 };
@@ -50,6 +51,10 @@ pub struct SubmissionRecord {
     pub audit_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_xptr_kernels: Vec<String>,
+    #[serde(default)]
+    pub s2_native_precompiled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +116,8 @@ impl RegistryStore {
             audits: Vec::new(),
             audit_sha256: None,
             signing_payload: None,
+            native_xptr_kernels: Vec::new(),
+            s2_native_precompiled: false,
             rejection_reason: None,
             published_entry: None,
         };
@@ -118,12 +125,27 @@ impl RegistryStore {
 
         match inspect_tarball(bytes).and_then(|insp| {
             ensure_package_allowed(&insp.desc.package)?;
-            Ok(insp)
+            let nat = process_s2_native_tarball(&insp.desc.package, bytes)?;
+            if let Some(ref rewritten) = nat.rewritten_tarball {
+                let updated = inspect_tarball(rewritten)?;
+                Ok((updated, nat))
+            } else {
+                Ok((insp, nat))
+            }
         }) {
-            Ok(insp) => {
+            Ok((insp, nat)) => {
                 rec.package = insp.desc.package;
                 rec.version = insp.desc.version;
                 rec.tree_sha256 = insp.tree_sha256;
+                rec.native_xptr_kernels = nat.native_xptr_kernels;
+                rec.s2_native_precompiled = nat.s2_native_precompiled;
+                if let Some(rewritten) = nat.rewritten_tarball {
+                    let new_sha = hex::encode(Sha256::digest(&rewritten));
+                    let new_rel = format!("quarantine/{new_sha}.tar.gz");
+                    write_atomic_bytes(&self.data_dir.join(&new_rel), &rewritten)?;
+                    rec.tarball_sha256 = new_sha;
+                    rec.quarantine_path = new_rel;
+                }
                 rec.state = SubmissionState::S2_AUTO_GATED;
                 rec.transitions.push(SubmissionState::S2_AUTO_GATED);
             }
