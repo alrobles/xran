@@ -64,3 +64,38 @@ jobs:
           $imports = & $llvmObjdump -p target\release\xran.exe | Out-String
           if ($imports -notmatch '(?i)KERNEL32\.dll') { throw "PE import table self-check failed (KERNEL32.dll missing)" }
           if ($imports -match '(?i)(^|\s|[:\\])R(blas|lapack)?\.dll') { throw "FAIL: R.dll linked into xran.exe" }
+
+      - name: Setup R on Windows for win.binary E2E
+        if: runner.os == 'Windows'
+        uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: false
+
+      - name: Windows win.binary build, ingest, and install.packages E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rMinor = (& Rscript.exe -e "cat(paste0(R.version\$major, '.', strsplit(R.version\$minor, '\\.')[[1]][1]))").Trim()
+          $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\winbin_e2e"
+          $pkgSrc = New-Item -ItemType Directory -Force -Path "$work\winprobe.xr\R"
+          Set-Content -Path "$work\winprobe.xr\DESCRIPTION" -Value "Package: winprobe.xr`nVersion: 0.1.0`nTitle: WinProbe`nLicense: MIT`nNeedsCompilation: no"
+          Set-Content -Path "$work\winprobe.xr\NAMESPACE" -Value "export(win_ping)"
+          Set-Content -Path "$work\winprobe.xr\R\ping.R" -Value "win_ping <- function() 42L"
+          Push-Location $work
+          & R.exe CMD INSTALL --build winprobe.xr
+          if ($LASTEXITCODE -ne 0) { throw "R CMD INSTALL --build failed" }
+          $zipFile = Get-ChildItem -Filter "winprobe.xr_*.zip" | Select-Object -First 1
+          if (-not $zipFile) { throw "No .zip produced by R CMD INSTALL --build" }
+          $dataDir = "$work\xran_data"
+          & "$env:GITHUB_WORKSPACE\target\release\xran.exe" ingest-win $zipFile.FullName --r-minor $rMinor --data-dir $dataDir
+          if ($LASTEXITCODE -ne 0) { throw "xran ingest-win failed" }
+          $srv = Start-Process -FilePath "$env:GITHUB_WORKSPACE\target\release\xran.exe" -ArgumentList "serve --bind 127.0.0.1:18788 --data-dir `"$dataDir`"" -PassThru -NoNewWindow
+          try {
+            Start-Sleep -Seconds 2
+            $rLib = New-Item -ItemType Directory -Force -Path "$work\rlib"
+            & Rscript.exe -e "install.packages('winprobe.xr', repos='http://127.0.0.1:18788', type='win.binary', lib='$($rLib.FullName -replace '\\','/')'); library(winprobe.xr, lib.loc='$($rLib.FullName -replace '\\','/')'); stopifnot(win_ping() == 42L); cat('WIN_BINARY_E2E_OK\n')"
+            if ($LASTEXITCODE -ne 0) { throw "install.packages(type='win.binary') E2E failed" }
+          } finally {
+            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+            Pop-Location
+          }

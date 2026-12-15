@@ -10,9 +10,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
-use crate::dcf::{
-    normalize_xr_pkg_name, validate_contrib_filename, validate_windows_zip_filename,
-};
+use crate::dcf::{normalize_xr_pkg_name, validate_contrib_filename, validate_windows_zip_filename};
+use crate::pipeline::{ApproveRequest, AuditRequest, SubmissionState};
 use crate::store::{MAX_PUBLISH_BYTES, RegistryStore};
 use crate::ui::render_catalog_html;
 
@@ -20,6 +19,7 @@ use crate::ui::render_catalog_html;
 pub struct AppState {
     pub store: Arc<RegistryStore>,
     pub publish_token: Option<String>,
+    pub trusted_ed25519_pubkey: Option<[u8; 32]>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -39,6 +39,23 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/publish",
             post(post_publish).layer(DefaultBodyLimit::max(MAX_PUBLISH_BYTES)),
+        )
+        .route(
+            "/api/v1/publish/windows/{r_minor}",
+            post(post_publish_windows).layer(DefaultBodyLimit::max(MAX_PUBLISH_BYTES)),
+        )
+        .route(
+            "/api/v1/submissions",
+            post(post_submission).layer(DefaultBodyLimit::max(MAX_PUBLISH_BYTES)),
+        )
+        .route("/api/v1/submissions/{id}", get(get_submission))
+        .route(
+            "/api/v1/submissions/{id}/audit",
+            post(post_submission_audit),
+        )
+        .route(
+            "/api/v1/submissions/{id}/approve",
+            post(post_submission_approve),
         )
         .route("/src/contrib/PACKAGES", get(get_cran_packages))
         .route("/src/contrib/PACKAGES.gz", get(get_cran_packages_gz))
@@ -156,17 +173,15 @@ async fn get_package_stub(
         .into_response()
 }
 
-async fn post_publish(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+fn check_publish_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let Some(ref expected_token) = state.publish_token else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "publish disabled: token not configured" })),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "publish disabled: token not configured" })),
+            )
+                .into_response(),
+        );
     };
     let provided = headers
         .get(header::AUTHORIZATION)
@@ -174,11 +189,20 @@ async fn post_publish(
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
     if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid or missing bearer token" })),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or missing bearer token" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn post_publish(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(resp) = check_publish_auth(&state, &headers) {
+        return resp;
     }
 
     match state.store.ingest_tarball_bytes(&body, None).await {
@@ -195,8 +219,125 @@ async fn post_publish(
     }
 }
 
+async fn post_publish_windows(
+    State(state): State<AppState>,
+    AxumPath(r_minor): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_publish_auth(&state, &headers) {
+        return resp;
+    }
+    match state.store.ingest_windows_zip_bytes(&r_minor, &body).await {
+        Ok(entry) => (StatusCode::OK, Json(entry)).into_response(),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let status = if msg.starts_with("CONFLICT:") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn post_submission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_publish_auth(&state, &headers) {
+        return resp;
+    }
+    match state.store.submit_tarball(&body) {
+        Ok(rec) => {
+            let status = if rec.state == SubmissionState::REJECTED {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(rec)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_submission(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.store.load_submission(&id) {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_submission_audit(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<AuditRequest>,
+) -> Response {
+    if let Some(resp) = check_publish_auth(&state, &headers) {
+        return resp;
+    }
+    match state.store.record_multiagent_audit(&id, req.audits) {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_submission_approve(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<ApproveRequest>,
+) -> Response {
+    if let Some(resp) = check_publish_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(ref trusted_pk) = state.trusted_ed25519_pubkey else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "human Ed25519 public key not configured" })),
+        )
+            .into_response();
+    };
+    match state
+        .store
+        .approve_with_ed25519(&id, trusted_pk, &req)
+        .await
+    {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let status = if msg.contains("FORBIDDEN:") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
 async fn get_cran_packages(State(state): State<AppState>) -> Response {
-    let path = state.store.data_dir.join("src").join("contrib").join("PACKAGES");
+    let path = state
+        .store
+        .data_dir
+        .join("src")
+        .join("contrib")
+        .join("PACKAGES");
     match tokio::fs::read(path).await {
         Ok(bytes) => (
             StatusCode::OK,

@@ -49,7 +49,9 @@ fn append_file<W: Write>(builder: &mut Builder<W>, path: &str, data: &[u8]) {
     header.set_size(data.len() as u64);
     header.set_mode(0o644);
     header.set_cksum();
-    builder.append_data(&mut header, path, data).expect("append");
+    builder
+        .append_data(&mut header, path, data)
+        .expect("append");
 }
 
 #[tokio::test]
@@ -73,6 +75,7 @@ async fn xran_dual_api_seed_publish_and_guard_e2e() {
     let app = build_router(AppState {
         store: Arc::clone(&store),
         publish_token: Some("secret-token".to_string()),
+        trusted_ed25519_pubkey: None,
     });
 
     // Alias -xr resolves to .xr
@@ -144,7 +147,7 @@ async fn xran_dual_api_seed_publish_and_guard_e2e() {
         .expect("resp");
     assert_eq!(res_ok.status(), StatusCode::OK);
 
-    // Windows binary CRAN endpoints initialized & validated
+    // Windows binary CRAN endpoints return 404 before any .zip is published
     let res_win_pkg = app
         .clone()
         .oneshot(
@@ -155,19 +158,7 @@ async fn xran_dual_api_seed_publish_and_guard_e2e() {
         )
         .await
         .expect("resp");
-    assert_eq!(res_win_pkg.status(), StatusCode::OK);
-
-    let res_win_gz = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/bin/windows/contrib/4.4/PACKAGES.gz")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(res_win_gz.status(), StatusCode::OK);
+    assert_eq!(res_win_pkg.status(), StatusCode::NOT_FOUND);
 
     let res_win_bad = app
         .clone()

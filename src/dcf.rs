@@ -1,11 +1,149 @@
-//! CRAN `DESCRIPTION` (DCF) parser, package name normalizer, and exclusion guard.
+//! CRAN `DESCRIPTION` (DCF) parser, `CranVersion`, dependency bounds, and exclusion guard.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 const FORBIDDEN_PACKAGES: &[&str] = &["mdd", "mdddb", "mddmaps", "rosario"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CranVersion {
+    pub raw: String,
+    segs: Vec<u64>,
+}
+
+impl PartialEq for CranVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.segs == other.segs
+    }
+}
+
+impl Eq for CranVersion {}
+
+impl CranVersion {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "empty CRAN version string");
+        let mut segs = Vec::new();
+        for part in trimmed.split(['.', '-']) {
+            anyhow::ensure!(!part.is_empty(), "malformed CRAN version `{trimmed}`");
+            let num: u64 = part.parse().with_context(|| {
+                format!("invalid numeric segment `{part}` in version `{trimmed}`")
+            })?;
+            segs.push(num);
+        }
+        while segs.len() > 1 && segs.last() == Some(&0) {
+            segs.pop();
+        }
+        Ok(Self {
+            raw: trimmed.to_string(),
+            segs,
+        })
+    }
+}
+
+impl Ord for CranVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.segs.cmp(&other.segs)
+    }
+}
+
+impl PartialOrd for CranVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for CranVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VersionOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Eq,
+    Ne,
+}
+
+impl fmt::Display for VersionOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ge => f.write_str(">="),
+            Self::Gt => f.write_str(">"),
+            Self::Le => f.write_str("<="),
+            Self::Lt => f.write_str("<"),
+            Self::Eq => f.write_str("=="),
+            Self::Ne => f.write_str("!="),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepConstraint {
+    pub name: String,
+    pub op: Option<VersionOp>,
+    pub version: Option<CranVersion>,
+}
+
+impl DepConstraint {
+    #[must_use]
+    pub fn to_dcf_string(&self) -> String {
+        match (&self.op, &self.version) {
+            (Some(op), Some(ver)) => format!("{} ({op} {ver})", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+pub fn parse_dep_spec(raw: &str) -> anyhow::Result<DepConstraint> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "empty dependency entry");
+    let Some((name_part, rest)) = trimmed.split_once('(') else {
+        return Ok(DepConstraint {
+            name: trimmed.to_string(),
+            op: None,
+            version: None,
+        });
+    };
+    let name = name_part.trim().to_string();
+    anyhow::ensure!(!name.is_empty(), "missing package name in `{trimmed}`");
+    let inner = rest
+        .trim()
+        .strip_suffix(')')
+        .with_context(|| format!("unclosed '(' in dependency `{trimmed}`"))?
+        .trim();
+    let (op, ver_str) = if let Some(v) = inner.strip_prefix(">=") {
+        (VersionOp::Ge, v)
+    } else if let Some(v) = inner.strip_prefix("<=") {
+        (VersionOp::Le, v)
+    } else if let Some(v) = inner.strip_prefix("==") {
+        (VersionOp::Eq, v)
+    } else if let Some(v) = inner.strip_prefix("!=") {
+        (VersionOp::Ne, v)
+    } else if let Some(v) = inner.strip_prefix('>') {
+        (VersionOp::Gt, v)
+    } else if let Some(v) = inner.strip_prefix('<') {
+        (VersionOp::Lt, v)
+    } else if let Some(v) = inner.strip_prefix('=') {
+        (VersionOp::Eq, v)
+    } else {
+        bail!("unsupported version operator in dependency `{trimmed}`");
+    };
+    let version = CranVersion::parse(ver_str)?;
+    Ok(DepConstraint {
+        name,
+        op: Some(op),
+        version: Some(version),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedDescription {
@@ -124,6 +262,7 @@ pub fn parse_description_dcf(raw: &str) -> anyhow::Result<ParsedDescription> {
         !version.is_empty(),
         "DESCRIPTION for `{package}` missing `Version`"
     );
+    let _ = CranVersion::parse(&version)?;
 
     let title = fields
         .get("Title")
@@ -151,29 +290,27 @@ pub fn parse_description_dcf(raw: &str) -> anyhow::Result<ParsedDescription> {
         title,
         license,
         needs_compilation,
-        depends: parse_dep_list(fields.get("Depends").map(String::as_str)),
-        imports: parse_dep_list(fields.get("Imports").map(String::as_str)),
-        suggests: parse_dep_list(fields.get("Suggests").map(String::as_str)),
-        linking_to: parse_dep_list(fields.get("LinkingTo").map(String::as_str)),
+        depends: parse_dep_list(fields.get("Depends").map(String::as_str))?,
+        imports: parse_dep_list(fields.get("Imports").map(String::as_str))?,
+        suggests: parse_dep_list(fields.get("Suggests").map(String::as_str))?,
+        linking_to: parse_dep_list(fields.get("LinkingTo").map(String::as_str))?,
     })
 }
 
-fn parse_dep_list(raw: Option<&str>) -> Vec<String> {
+fn parse_dep_list(raw: Option<&str>) -> anyhow::Result<Vec<String>> {
     let Some(text) = raw else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    text.split(',')
-        .map(|item| {
-            let trimmed = item.trim();
-            trimmed
-                .split('(')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    for item in text.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = parse_dep_spec(trimmed)?;
+        out.push(parsed.to_dcf_string());
+    }
+    Ok(out)
 }
 
 pub fn format_cran_packages_entry(
@@ -238,14 +375,11 @@ pub fn validate_contrib_filename(filename: &str) -> anyhow::Result<&str> {
 }
 
 /// Validate CRAN Windows binary contrib filename (`pkg_ver.zip`) and `r_minor` (`4.4`).
-pub fn validate_windows_zip_filename<'a>(r_minor: &str, filename: &'a str) -> anyhow::Result<&'a str> {
-    let valid_r = !r_minor.is_empty()
-        && r_minor.len() <= 8
-        && r_minor.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    anyhow::ensure!(
-        valid_r && !r_minor.contains(".."),
-        "invalid R minor version `{r_minor}`"
-    );
+pub fn validate_windows_zip_filename<'a>(
+    r_minor: &str,
+    filename: &'a str,
+) -> anyhow::Result<&'a str> {
+    validate_r_minor(r_minor)?;
     anyhow::ensure!(
         !filename.is_empty()
             && !filename.contains('/')
@@ -257,9 +391,42 @@ pub fn validate_windows_zip_filename<'a>(r_minor: &str, filename: &'a str) -> an
     Ok(filename)
 }
 
+pub fn validate_r_minor(r_minor: &str) -> anyhow::Result<()> {
+    let valid_r = !r_minor.is_empty()
+        && r_minor.len() <= 8
+        && r_minor.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    anyhow::ensure!(
+        valid_r && !r_minor.contains(".."),
+        "invalid R minor version `{r_minor}`"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_windows_zip_filename;
+    use super::*;
+
+    #[test]
+    fn cran_version_orders_0_9_before_0_10_before_1_10() {
+        let v09 = CranVersion::parse("0.9.0").unwrap();
+        let v010 = CranVersion::parse("0.10.0").unwrap();
+        let v10 = CranVersion::parse("1.0").unwrap();
+        let v100 = CranVersion::parse("1.0.0").unwrap();
+        let v110 = CranVersion::parse("1.10.0").unwrap();
+        assert!(v09 < v010);
+        assert!(v010 < v10);
+        assert_eq!(v10, v100);
+        assert!(v100 < v110);
+    }
+
+    #[test]
+    fn dcf_preserves_full_version_bounds() {
+        let raw = "Package: demo.xr\nVersion: 0.10.0\nTitle: Demo\nLicense: MIT\nDepends: R (>= 4.1.0)\nImports: core ( >= 0.10.0 ), utils\nLinkingTo: Rcpp,\n";
+        let parsed = parse_description_dcf(raw).unwrap();
+        assert_eq!(parsed.depends, vec!["R (>= 4.1.0)"]);
+        assert_eq!(parsed.imports, vec!["core (>= 0.10.0)", "utils"]);
+        assert_eq!(parsed.linking_to, vec!["Rcpp"]);
+    }
 
     #[test]
     fn validates_windows_zip_paths() {
