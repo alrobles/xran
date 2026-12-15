@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-3os:
+    name: Rust (${{ matrix.os }})
+    if: ${{ !github.event.repository.private || vars.ENABLE_PRIVATE_HOSTED_CI == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (--all-targets -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Cargo Deny (ADR-003 0% libR & license gate)
+        run: cargo deny check
+
+      - name: Build release (--locked)
+        run: cargo build --release --locked
+
+      - name: Verify 0% libR import (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd target/release/xran | tee imports.txt
+          grep -qi 'libc' imports.txt
+          if grep -qi 'libR' imports.txt; then echo "FAIL: libR linked"; exit 1; fi
+
+      - name: Verify 0% libR import (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L target/release/xran | tee imports.txt
+          grep -qi 'libSystem' imports.txt
+          if grep -qi 'libR' imports.txt; then echo "FAIL: libR linked"; exit 1; fi
+
+      - name: Verify 0% R.dll import (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmObjdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
+          if (-not (Test-Path $llvmObjdump)) { throw "llvm-objdump.exe not found" }
+          $imports = & $llvmObjdump -p target\release\xran.exe | Out-String
+          if ($imports -notmatch '(?i)KERNEL32\.dll') { throw "PE import table self-check failed (KERNEL32.dll missing)" }
+          if ($imports -match '(?i)(^|\s|[:\\])R(blas|lapack)?\.dll') { throw "FAIL: R.dll linked into xran.exe" }

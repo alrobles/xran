@@ -68,6 +68,24 @@ impl RegistryStore {
         fs::create_dir_all(data_dir.join("cas"))?;
         fs::create_dir_all(data_dir.join("stubs"))?;
         fs::create_dir_all(data_dir.join("src").join("contrib"))?;
+        for r_minor in ["4.4", "4.5"] {
+            let win_dir = data_dir
+                .join("bin")
+                .join("windows")
+                .join("contrib")
+                .join(r_minor);
+            fs::create_dir_all(&win_dir)?;
+            let pkg_txt = win_dir.join("PACKAGES");
+            let pkg_gz = win_dir.join("PACKAGES.gz");
+            if !pkg_txt.is_file() {
+                fs::write(&pkg_txt, b"")?;
+            }
+            if !pkg_gz.is_file() {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(b"")?;
+                fs::write(&pkg_gz, enc.finish()?)?;
+            }
+        }
 
         let index_path = data_dir.join("index.json");
         let index = if index_path.is_file() {

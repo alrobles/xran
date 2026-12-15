@@ -236,3 +236,39 @@ pub fn validate_contrib_filename(filename: &str) -> anyhow::Result<&str> {
         .context("missing .tar.gz suffix")?;
     Ok(filename)
 }
+
+/// Validate CRAN Windows binary contrib filename (`pkg_ver.zip`) and `r_minor` (`4.4`).
+pub fn validate_windows_zip_filename<'a>(r_minor: &str, filename: &'a str) -> anyhow::Result<&'a str> {
+    let valid_r = !r_minor.is_empty()
+        && r_minor.len() <= 8
+        && r_minor.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    anyhow::ensure!(
+        valid_r && !r_minor.contains(".."),
+        "invalid R minor version `{r_minor}`"
+    );
+    anyhow::ensure!(
+        !filename.is_empty()
+            && !filename.contains('/')
+            && !filename.contains('\\')
+            && !filename.contains("..")
+            && filename.ends_with(".zip"),
+        "invalid Windows binary filename `{filename}`"
+    );
+    Ok(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_windows_zip_filename;
+
+    #[test]
+    fn validates_windows_zip_paths() {
+        assert_eq!(
+            validate_windows_zip_filename("4.4", "ucminfrust.xr_0.1.0.zip").unwrap(),
+            "ucminfrust.xr_0.1.0.zip"
+        );
+        assert!(validate_windows_zip_filename("../etc", "a.zip").is_err());
+        assert!(validate_windows_zip_filename("4.4", "../a.zip").is_err());
+        assert!(validate_windows_zip_filename("4.4", "a.tar.gz").is_err());
+    }
+}

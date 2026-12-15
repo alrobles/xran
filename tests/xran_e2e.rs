@@ -144,6 +144,43 @@ async fn xran_dual_api_seed_publish_and_guard_e2e() {
         .expect("resp");
     assert_eq!(res_ok.status(), StatusCode::OK);
 
+    // Windows binary CRAN endpoints initialized & validated
+    let res_win_pkg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/bin/windows/contrib/4.4/PACKAGES")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res_win_pkg.status(), StatusCode::OK);
+
+    let res_win_gz = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/bin/windows/contrib/4.4/PACKAGES.gz")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res_win_gz.status(), StatusCode::OK);
+
+    let res_win_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/bin/windows/contrib/4.4/bad.tar.gz")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res_win_bad.status(), StatusCode::BAD_REQUEST);
+
     // Forbidden package mdd rejected -> 422
     let tb_mdd = build_test_tarball("mdd", "0.1.0", None);
     let res_mdd = app

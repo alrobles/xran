@@ -2,7 +2,7 @@
 name = "xran"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.85"
 license = "MIT"
 authors = ["alrobles Factory"]
 description = "XRAN — Extended R Archive Network dual CRAN + uv-for-xr package registry"

@@ -10,7 +10,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
-use crate::dcf::{normalize_xr_pkg_name, validate_contrib_filename};
+use crate::dcf::{
+    normalize_xr_pkg_name, validate_contrib_filename, validate_windows_zip_filename,
+};
 use crate::store::{MAX_PUBLISH_BYTES, RegistryStore};
 use crate::ui::render_catalog_html;
 
@@ -41,6 +43,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/src/contrib/PACKAGES", get(get_cran_packages))
         .route("/src/contrib/PACKAGES.gz", get(get_cran_packages_gz))
         .route("/src/contrib/{filename}", get(get_cran_tarball))
+        .route(
+            "/bin/windows/contrib/{r_minor}/PACKAGES",
+            get(get_win_packages),
+        )
+        .route(
+            "/bin/windows/contrib/{r_minor}/PACKAGES.gz",
+            get(get_win_packages_gz),
+        )
+        .route(
+            "/bin/windows/contrib/{r_minor}/{filename}",
+            get(get_win_zip),
+        )
         .with_state(state)
 }
 
@@ -233,6 +247,78 @@ async fn get_cran_tarball(
         )
             .into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "tarball not found").into_response(),
+    }
+}
+
+async fn get_win_packages(
+    State(state): State<AppState>,
+    AxumPath(r_minor): AxumPath<String>,
+) -> Response {
+    let path = state
+        .store
+        .data_dir
+        .join("bin")
+        .join("windows")
+        .join("contrib")
+        .join(&r_minor)
+        .join("PACKAGES");
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Windows PACKAGES not found").into_response(),
+    }
+}
+
+async fn get_win_packages_gz(
+    State(state): State<AppState>,
+    AxumPath(r_minor): AxumPath<String>,
+) -> Response {
+    let path = state
+        .store
+        .data_dir
+        .join("bin")
+        .join("windows")
+        .join("contrib")
+        .join(&r_minor)
+        .join("PACKAGES.gz");
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/gzip")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Windows PACKAGES.gz not found").into_response(),
+    }
+}
+
+async fn get_win_zip(
+    State(state): State<AppState>,
+    AxumPath((r_minor, filename)): AxumPath<(String, String)>,
+) -> Response {
+    let Ok(safe_name) = validate_windows_zip_filename(&r_minor, &filename) else {
+        return (StatusCode::BAD_REQUEST, "invalid Windows binary filename").into_response();
+    };
+    let path = state
+        .store
+        .data_dir
+        .join("bin")
+        .join("windows")
+        .join("contrib")
+        .join(&r_minor)
+        .join(safe_name);
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/zip")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Windows binary zip not found").into_response(),
     }
 }
 
