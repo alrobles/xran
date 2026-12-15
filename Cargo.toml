@@ -1,0 +1,28 @@
+[package]
+name = "xran"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["alrobles Factory"]
+description = "XRAN — Extended R Archive Network dual CRAN + uv-for-xr package registry"
+repository = "https://github.com/alrobles/xran"
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8"
+clap = { version = "4.5.20", features = ["derive"] }
+flate2 = "1.0"
+hex = "0.4"
+serde = { version = "1.0.215", features = ["derive"] }
+serde_json = "1.0.132"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+
+[dev-dependencies]
+tempfile = "3.9.0"
+tower = "0.5"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

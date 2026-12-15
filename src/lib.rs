@@ -1,0 +1,6 @@
+//! XRAN — Extended R Archive Network library crate (`0% libR`).
+
+pub mod dcf;
+pub mod routes;
+pub mod store;
+pub mod ui;

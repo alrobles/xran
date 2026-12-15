@@ -1,0 +1,6 @@
+# Example Cloudflare Tunnel ingress rule for exposing XRAN cleanly over HTTPS
+# Merge this rule into your host cloudflared config.yml:
+ingress:
+  - hostname: xran.example.org
+    service: http://127.0.0.1:8788
+  - service: http_status:404
