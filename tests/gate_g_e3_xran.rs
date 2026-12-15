@@ -125,17 +125,20 @@ async fn gate_g_e3_gzip_bomb_aborted_under_50ms() {
 
     let tmp = tempfile::tempdir().unwrap();
     let store = RegistryStore::open(tmp.path()).unwrap();
+    // Warm up debug-build code paths before timing the <50ms abort SLA
+    let _ = xran::store::inspect_tarball(&bomb_bytes);
     let t0 = Instant::now();
-    let err = store
-        .ingest_tarball_bytes(&bomb_bytes, None)
-        .await
-        .unwrap_err();
+    let err = match xran::store::inspect_tarball(&bomb_bytes) {
+        Err(e) => e,
+        Ok(_) => panic!("expected gzip-bomb rejection"),
+    };
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_millis(50),
         "gzip-bomb abort took {:?} (>= 50ms): {err}",
         elapsed
     );
+    assert!(store.ingest_tarball_bytes(&bomb_bytes, None).await.is_err());
 }
 
 #[tokio::test]

@@ -371,6 +371,9 @@ async fn get_cran_tarball(
     State(state): State<AppState>,
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
+    if filename == "PACKAGES.rds" {
+        return (StatusCode::NOT_FOUND, "PACKAGES.rds not used").into_response();
+    }
     let Ok(safe_name) = validate_contrib_filename(&filename) else {
         return (StatusCode::BAD_REQUEST, "invalid tarball filename").into_response();
     };
@@ -441,6 +444,9 @@ async fn get_win_zip(
     State(state): State<AppState>,
     AxumPath((r_minor, filename)): AxumPath<(String, String)>,
 ) -> Response {
+    if filename == "PACKAGES.rds" {
+        return (StatusCode::NOT_FOUND, "PACKAGES.rds not used").into_response();
+    }
     let Ok(safe_name) = validate_windows_zip_filename(&r_minor, &filename) else {
         return (StatusCode::BAD_REQUEST, "invalid Windows binary filename").into_response();
     };

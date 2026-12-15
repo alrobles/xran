@@ -75,7 +75,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $rMinor = (& Rscript.exe -e "cat(paste0(R.version\$major, '.', strsplit(R.version\$minor, '\\.')[[1]][1]))").Trim()
+          $rMinor = (& Rscript.exe -e 'cat(paste0(R.version$major, ".", sub("\\..*$", "", R.version$minor)))').Trim()
+          if (-not $rMinor) { throw "Failed to detect R major.minor" }
           $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\winbin_e2e"
           $pkgSrc = New-Item -ItemType Directory -Force -Path "$work\winprobe.xr\R"
           Set-Content -Path "$work\winprobe.xr\DESCRIPTION" -Value "Package: winprobe.xr`nVersion: 0.1.0`nTitle: WinProbe`nLicense: MIT`nNeedsCompilation: no"
@@ -93,7 +94,8 @@ jobs:
           try {
             Start-Sleep -Seconds 2
             $rLib = New-Item -ItemType Directory -Force -Path "$work\rlib"
-            & Rscript.exe -e "install.packages('winprobe.xr', repos='http://127.0.0.1:18788', type='win.binary', lib='$($rLib.FullName -replace '\\','/')'); library(winprobe.xr, lib.loc='$($rLib.FullName -replace '\\','/')'); stopifnot(win_ping() == 42L); cat('WIN_BINARY_E2E_OK\n')"
+            $rLibSlash = ($rLib.FullName -replace '\\','/')
+            & Rscript.exe -e "install.packages('winprobe.xr', repos='http://127.0.0.1:18788', type='win.binary', lib='$rLibSlash'); library(winprobe.xr, lib.loc='$rLibSlash'); stopifnot(win_ping() == 42L); cat('WIN_BINARY_E2E_OK\n')"
             if ($LASTEXITCODE -ne 0) { throw "install.packages(type='win.binary') E2E failed" }
           } finally {
             Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
