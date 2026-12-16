@@ -34,6 +34,10 @@ enum Commands {
         token_env: String,
         #[arg(long, default_value = "XRAN_HUMAN_PUBKEY_HEX")]
         pubkey_env: String,
+        #[arg(long, default_value_t = false)]
+        unsafe_allow_direct_publish: bool,
+        #[arg(long, default_value_t = false)]
+        strict_role_tokens: bool,
     },
     /// Ingest a source tarball into an XRAN data directory
     Ingest {
@@ -53,10 +57,12 @@ enum Commands {
     },
     /// Generate a fresh Ed25519 keypair for S4 -> S5 human approval
     Keygen,
-    /// Sign an S4 canonical signing payload with an Ed25519 secret key hex
+    /// Sign an S4 canonical signing payload with an Ed25519 secret key
     Sign {
         #[arg(long)]
-        secret_key_hex: String,
+        secret_key_hex: Option<String>,
+        #[arg(long)]
+        secret_key_file: Option<PathBuf>,
         #[arg(long)]
         payload: String,
     },
@@ -87,6 +93,8 @@ async fn run() -> anyhow::Result<()> {
             seed_dir,
             token_env,
             pubkey_env,
+            unsafe_allow_direct_publish,
+            strict_role_tokens,
         } => {
             let store = Arc::new(RegistryStore::open(&data_dir)?);
             if let Some(ref sd) = seed_dir {
@@ -95,19 +103,31 @@ async fn run() -> anyhow::Result<()> {
                     eprintln!("xran seeded {count} package(s) from {}", sd.display());
                 }
             }
-            let publish_token = std::env::var(&token_env)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let trusted_ed25519_pubkey = std::env::var(&pubkey_env)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let read_env = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let publish_token = read_env(&token_env);
+            let strict = strict_role_tokens
+                || read_env("XRAN_STRICT_ROLE_TOKENS")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let fallback = if strict { None } else { publish_token.clone() };
+            let submit_token = read_env("XRAN_SUBMIT_TOKEN").or_else(|| fallback.clone());
+            let auditor_token = read_env("XRAN_AUDITOR_TOKEN").or_else(|| fallback.clone());
+            let approver_token = read_env("XRAN_APPROVER_TOKEN").or(fallback);
+
+            let trusted_ed25519_pubkey = read_env(&pubkey_env)
                 .map(|h| decode_ed25519_pubkey_hex(&h))
                 .transpose()?;
             let app = build_router(AppState {
                 store,
                 publish_token,
+                submit_token,
+                auditor_token,
+                approver_token,
+                allow_direct_publish: unsafe_allow_direct_publish,
                 trusted_ed25519_pubkey,
             });
             let listener = tokio::net::TcpListener::bind(bind)
@@ -162,9 +182,22 @@ async fn run() -> anyhow::Result<()> {
         }
         Commands::Sign {
             secret_key_hex,
+            secret_key_file,
             payload,
         } => {
-            let sk_bytes = hex::decode(secret_key_hex.trim()).context("invalid secret key hex")?;
+            let raw_hex = if let Some(hex_val) = secret_key_hex {
+                hex_val
+            } else if let Some(path) = secret_key_file {
+                fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read secret key file {}", path.display()))?
+            } else if let Ok(env_val) = std::env::var("XRAN_SIGNING_KEY_HEX") {
+                env_val
+            } else {
+                anyhow::bail!(
+                    "provide --secret-key-hex, --secret-key-file, or XRAN_SIGNING_KEY_HEX"
+                );
+            };
+            let sk_bytes = hex::decode(raw_hex.trim()).context("invalid secret key hex")?;
             anyhow::ensure!(sk_bytes.len() == 32, "secret key must be 32 bytes");
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&sk_bytes);

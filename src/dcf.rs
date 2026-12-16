@@ -313,10 +313,33 @@ fn parse_dep_list(raw: Option<&str>) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
 pub fn format_cran_packages_entry(
     pkg: &ParsedDescription,
     md5_or_sha_note: Option<&str>,
     file_name: &str,
+) -> String {
+    format_cran_packages_entry_with_provenance(pkg, md5_or_sha_note, file_name, None)
+}
+
+pub fn format_cran_packages_entry_with_provenance(
+    pkg: &ParsedDescription,
+    md5_or_sha_note: Option<&str>,
+    file_name: &str,
+    provenance: Option<&PackageProvenance>,
 ) -> String {
     let mut lines = vec![
         format!("Package: {}", pkg.package),
@@ -338,6 +361,17 @@ pub fn format_cran_packages_entry(
     lines.push(format!("NeedsCompilation: {}", pkg.needs_compilation));
     if let Some(sha) = md5_or_sha_note {
         lines.push(format!("X-XRAN-SHA256: {sha}"));
+    }
+    if let Some(prov) = provenance {
+        if let Some(ref audit_sha) = prov.audit_sha256 {
+            lines.push(format!("X-XRAN-Audit-SHA256: {audit_sha}"));
+        }
+        if let Some(ref pk) = prov.signer_pubkey_hex {
+            lines.push(format!("X-XRAN-Signer-Pubkey: {pk}"));
+        }
+        if let Some(ref sig) = prov.signature_hex {
+            lines.push(format!("X-XRAN-Ed25519-Sig: {sig}"));
+        }
     }
     let standard_name = format!("{}_{}.tar.gz", pkg.package, pkg.version);
     if file_name != standard_name {

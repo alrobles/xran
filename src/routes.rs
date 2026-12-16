@@ -8,17 +8,26 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
-use crate::dcf::{normalize_xr_pkg_name, validate_contrib_filename, validate_windows_zip_filename};
-use crate::pipeline::{ApproveRequest, AuditRequest, SubmissionState};
-use crate::store::{MAX_PUBLISH_BYTES, RegistryStore};
+use crate::dcf::{
+    PackageProvenance, normalize_xr_pkg_name, validate_contrib_filename,
+    validate_windows_zip_filename,
+};
+use crate::pipeline::{ApproveRequest, AuditRequest, SubmissionState, decode_ed25519_pubkey_hex};
+use crate::store::{MAX_PUBLISH_BYTES, RegistryStore, inspect_windows_zip};
 use crate::ui::render_catalog_html;
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<RegistryStore>,
     pub publish_token: Option<String>,
+    pub submit_token: Option<String>,
+    pub auditor_token: Option<String>,
+    pub approver_token: Option<String>,
+    pub allow_direct_publish: bool,
     pub trusted_ed25519_pubkey: Option<[u8; 32]>,
 }
 
@@ -27,6 +36,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(get_catalog))
         .route("/healthz", get(get_healthz))
         .route("/api/v1/index.json", get(get_index_json))
+        .route("/api/v1/windows_index.json", get(get_windows_index_json))
         .route("/api/v1/packages/{name}", get(get_package_meta))
         .route(
             "/api/v1/packages/{name}/{version}/tarball",
@@ -93,6 +103,11 @@ async fn get_index_json(State(state): State<AppState>) -> impl IntoResponse {
     Json(idx.clone())
 }
 
+async fn get_windows_index_json(State(state): State<AppState>) -> impl IntoResponse {
+    let widx = state.store.windows_index.read().await;
+    Json(widx.clone())
+}
+
 async fn get_package_meta(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
@@ -142,6 +157,16 @@ async fn get_package_tarball(
     if let Ok(hv) = HeaderValue::from_str(&entry.tarball_sha256) {
         headers.insert("X-XRAN-Sha256", hv);
     }
+    if let Some(ref pk) = entry.signer_pubkey_hex
+        && let Ok(hv) = HeaderValue::from_str(pk)
+    {
+        headers.insert("X-XRAN-Signer-Pubkey", hv);
+    }
+    if let Some(ref sig) = entry.signature_hex
+        && let Ok(hv) = HeaderValue::from_str(sig)
+    {
+        headers.insert("X-XRAN-Ed25519-Sig", hv);
+    }
     (StatusCode::OK, headers, bytes).into_response()
 }
 
@@ -173,8 +198,16 @@ async fn get_package_stub(
         .into_response()
 }
 
-fn check_publish_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let Some(ref expected_token) = state.publish_token else {
+fn extract_bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+
+fn check_role_token(expected: Option<&String>, headers: &HeaderMap) -> Option<Response> {
+    let Some(expected_token) = expected else {
         return Some(
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -183,11 +216,7 @@ fn check_publish_auth(state: &AppState, headers: &HeaderMap) -> Option<Response>
                 .into_response(),
         );
     };
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let provided = extract_bearer(headers);
     if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
         return Some(
             (
@@ -200,8 +229,54 @@ fn check_publish_auth(state: &AppState, headers: &HeaderMap) -> Option<Response>
     None
 }
 
+fn check_any_role_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let candidates: Vec<&String> = [
+        state.submit_token.as_ref(),
+        state.auditor_token.as_ref(),
+        state.approver_token.as_ref(),
+        state.publish_token.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if candidates.is_empty() {
+        return Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "auth disabled: no role tokens configured" })),
+            )
+                .into_response(),
+        );
+    }
+    let provided = extract_bearer(headers);
+    let ok = candidates
+        .iter()
+        .any(|tok| constant_time_eq(provided.as_bytes(), tok.as_bytes()));
+    if !ok {
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or missing bearer token" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
 async fn post_publish(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(resp) = check_publish_auth(&state, &headers) {
+    if !state.allow_direct_publish {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "FORBIDDEN: direct publish disabled; use S0->S5 admission pipeline" })),
+        )
+            .into_response();
+    }
+    let expected = state
+        .approver_token
+        .as_ref()
+        .or(state.publish_token.as_ref());
+    if let Some(resp) = check_role_token(expected, &headers) {
         return resp;
     }
 
@@ -219,16 +294,128 @@ async fn post_publish(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 }
 
+fn verify_windows_zip_ed25519(
+    trusted_pk: &[u8; 32],
+    headers: &HeaderMap,
+    r_minor: &str,
+    zip_bytes: &[u8],
+) -> Result<PackageProvenance, Response> {
+    let pk_hex = headers
+        .get("X-XRAN-Signer-Pubkey")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let sig_hex = headers
+        .get("X-XRAN-Ed25519-Sig")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if pk_hex.is_empty() || sig_hex.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "FORBIDDEN: missing X-XRAN-Signer-Pubkey or X-XRAN-Ed25519-Sig header" })),
+        )
+            .into_response());
+    }
+    let provided_pk = decode_ed25519_pubkey_hex(pk_hex).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("FORBIDDEN: {e:#}") })),
+        )
+            .into_response()
+    })?;
+    if &provided_pk != trusted_pk {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(
+                json!({ "error": "FORBIDDEN: signer public key does not match trusted human key" }),
+            ),
+        )
+            .into_response());
+    }
+    let sig_bytes = hex::decode(sig_hex).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("FORBIDDEN: invalid signature hex: {e}") })),
+        )
+            .into_response()
+    })?;
+    if sig_bytes.len() != 64 {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "FORBIDDEN: Ed25519 signature must be 64 bytes" })),
+        )
+            .into_response());
+    }
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&sig_bytes);
+    let signature = Signature::from_bytes(&sig_arr);
+    let verifying_key = VerifyingKey::from_bytes(trusted_pk).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("FORBIDDEN: invalid verifying key: {e}") })),
+        )
+            .into_response()
+    })?;
+
+    let desc = inspect_windows_zip(zip_bytes).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+            .into_response()
+    })?;
+    let zip_sha256 = hex::encode(Sha256::digest(zip_bytes));
+    let payload = format!(
+        "xran-winbin-ed25519-v1:{}:{}:{}:{}",
+        desc.package, desc.version, r_minor, zip_sha256
+    );
+    verifying_key
+        .verify(payload.as_bytes(), &signature)
+        .map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "FORBIDDEN: Ed25519 signature verification failed" })),
+            )
+                .into_response()
+        })?;
+
+    Ok(PackageProvenance {
+        submission_id: None,
+        audit_sha256: None,
+        signing_payload: Some(payload),
+        signer_pubkey_hex: Some(pk_hex.to_ascii_lowercase()),
+        signature_hex: Some(sig_hex.to_ascii_lowercase()),
+    })
+}
+
 async fn post_publish_windows(
     State(state): State<AppState>,
     AxumPath(r_minor): AxumPath<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(resp) = check_publish_auth(&state, &headers) {
+    let expected = state
+        .approver_token
+        .as_ref()
+        .or(state.publish_token.as_ref());
+    if let Some(resp) = check_role_token(expected, &headers) {
         return resp;
     }
-    match state.store.ingest_windows_zip_bytes(&r_minor, &body).await {
+    let provenance = if let Some(ref trusted_pk) = state.trusted_ed25519_pubkey {
+        match verify_windows_zip_ed25519(trusted_pk, &headers, &r_minor, &body) {
+            Ok(prov) => Some(prov),
+            Err(resp) => return resp,
+        }
+    } else {
+        None
+    };
+
+    match state
+        .store
+        .ingest_windows_zip_bytes_with_provenance(&r_minor, &body, provenance)
+        .await
+    {
         Ok(entry) => (StatusCode::OK, Json(entry)).into_response(),
         Err(err) => {
             let msg = format!("{err:#}");
@@ -247,11 +434,14 @@ async fn post_submission(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(resp) = check_publish_auth(&state, &headers) {
+    let expected = state.submit_token.as_ref().or(state.publish_token.as_ref());
+    if let Some(resp) = check_role_token(expected, &headers) {
         return resp;
     }
-    match state.store.submit_tarball(&body) {
-        Ok(rec) => {
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || store.submit_tarball(&body)).await;
+    match res {
+        Ok(Ok(rec)) => {
             let status = if rec.state == SubmissionState::REJECTED {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
@@ -259,15 +449,27 @@ async fn post_submission(
             };
             (status, Json(rec)).into_response()
         }
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("submission task failed: {join_err}") })),
         )
             .into_response(),
     }
 }
 
-async fn get_submission(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_submission(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_any_role_auth(&state, &headers) {
+        return resp;
+    }
     match state.store.load_submission(&id) {
         Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
         Err(err) => (
@@ -284,10 +486,14 @@ async fn post_submission_audit(
     headers: HeaderMap,
     Json(req): Json<AuditRequest>,
 ) -> Response {
-    if let Some(resp) = check_publish_auth(&state, &headers) {
+    let expected = state
+        .auditor_token
+        .as_ref()
+        .or(state.publish_token.as_ref());
+    if let Some(resp) = check_role_token(expected, &headers) {
         return resp;
     }
-    match state.store.record_multiagent_audit(&id, req.audits) {
+    match state.store.record_multiagent_audit(&id, req.audits).await {
         Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
         Err(err) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -303,7 +509,11 @@ async fn post_submission_approve(
     headers: HeaderMap,
     Json(req): Json<ApproveRequest>,
 ) -> Response {
-    if let Some(resp) = check_publish_auth(&state, &headers) {
+    let expected = state
+        .approver_token
+        .as_ref()
+        .or(state.publish_token.as_ref());
+    if let Some(resp) = check_role_token(expected, &headers) {
         return resp;
     }
     let Some(ref trusted_pk) = state.trusted_ed25519_pubkey else {
@@ -384,12 +594,35 @@ async fn get_cran_tarball(
         .join("contrib")
         .join(safe_name);
     match tokio::fs::read(path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/gzip")],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/gzip"),
+            );
+            let idx = state.store.index.read().await;
+            if let Some(entry) = idx
+                .packages
+                .values()
+                .flatten()
+                .find(|v| format!("{}_{}.tar.gz", v.name, v.version) == safe_name)
+            {
+                if let Ok(hv) = HeaderValue::from_str(&entry.tarball_sha256) {
+                    headers.insert("X-XRAN-Sha256", hv);
+                }
+                if let Some(ref pk) = entry.signer_pubkey_hex
+                    && let Ok(hv) = HeaderValue::from_str(pk)
+                {
+                    headers.insert("X-XRAN-Signer-Pubkey", hv);
+                }
+                if let Some(ref sig) = entry.signature_hex
+                    && let Ok(hv) = HeaderValue::from_str(sig)
+                {
+                    headers.insert("X-XRAN-Ed25519-Sig", hv);
+                }
+            }
+            (StatusCode::OK, headers, bytes).into_response()
+        }
         Err(_) => (StatusCode::NOT_FOUND, "tarball not found").into_response(),
     }
 }
@@ -470,11 +703,10 @@ async fn get_win_zip(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (x, y) in da.iter().zip(db.iter()) {
         diff |= x ^ y;
     }
     diff == 0

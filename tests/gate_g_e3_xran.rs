@@ -12,6 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
 use tar::Builder;
 use tower::ServiceExt;
 use xran::pipeline::{SubmissionRecord, SubmissionState};
@@ -71,6 +72,9 @@ fn build_win_zip(pkg: &str, ver: &str) -> Vec<u8> {
         .unwrap();
         zw.start_file(format!("{pkg}/NAMESPACE"), opts).unwrap();
         zw.write_all(b"export(fn_e3)\n").unwrap();
+        zw.start_file(format!("{pkg}/libs/x64/{pkg}.dll"), opts)
+            .unwrap();
+        zw.write_all(b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
         zw.finish().unwrap();
     }
     buf.into_inner()
@@ -153,6 +157,10 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
     let app = build_router(AppState {
         store: Arc::clone(&store),
         publish_token: Some("tok".to_string()),
+        submit_token: Some("tok".to_string()),
+        auditor_token: Some("tok".to_string()),
+        approver_token: Some("tok".to_string()),
+        allow_direct_publish: false,
         trusted_ed25519_pubkey: Some(pk_bytes),
     });
 
@@ -193,7 +201,7 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
                 .header(header::AUTHORIZATION, "Bearer tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"audits":[{"auditor_id":"agent-a","verdict":"approve","summary":"ok"}]}"#,
+                    r#"{"audits":[{"auditor_id":"agent-a","model_family":"claude","verdict":"approve","summary":"ok"}]}"#,
                 ))
                 .unwrap(),
         )
@@ -201,7 +209,7 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
         .unwrap();
     assert_eq!(res_1aud.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // >= 2 distinct auditors -> S3 -> S4_AWAITING_HUMAN_ED25519
+    // >= 2 distinct auditors & >= 2 distinct model_family -> S3 -> S4_AWAITING_HUMAN_ED25519
     let res_s4 = app
         .clone()
         .oneshot(
@@ -211,7 +219,7 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
                 .header(header::AUTHORIZATION, "Bearer tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"audits":[{"auditor_id":"agent-a","verdict":"approve","summary":"ok"},{"auditor_id":"agent-b","verdict":"approve","summary":"ok"}]}"#,
+                    r#"{"audits":[{"auditor_id":"agent-a","model_family":"claude","verdict":"approve","summary":"ok"},{"auditor_id":"agent-b","model_family":"gemini","verdict":"approve","summary":"ok"}]}"#,
                 ))
                 .unwrap(),
         )
@@ -275,8 +283,11 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
     assert_eq!(rec_s5.state, SubmissionState::S5_PUBLISHED);
     assert!(store.index.read().await.packages.contains_key("admit.xr"));
 
-    // Windows .zip ingestion -> PACKAGES + .zip downloadable
+    // Windows .zip ingestion -> signed + PACKAGES + .zip downloadable
     let zip_bytes = build_win_zip("admit.xr", "0.2.0");
+    let zip_sha = hex::encode(Sha256::digest(&zip_bytes));
+    let win_payload = format!("xran-winbin-ed25519-v1:admit.xr:0.2.0:4.4:{zip_sha}");
+    let win_sig = hex::encode(sk.sign(win_payload.as_bytes()).to_bytes());
     let res_win_pub = app
         .clone()
         .oneshot(
@@ -284,12 +295,15 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
                 .method("POST")
                 .uri("/api/v1/publish/windows/4.4")
                 .header(header::AUTHORIZATION, "Bearer tok")
+                .header("X-XRAN-Signer-Pubkey", &pk_hex)
+                .header("X-XRAN-Ed25519-Sig", &win_sig)
                 .body(Body::from(zip_bytes))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(res_win_pub.status(), StatusCode::OK);
+    assert_eq!(store.verify_store_async().await.unwrap(), 1);
 
     let res_win_pkgs = app
         .clone()

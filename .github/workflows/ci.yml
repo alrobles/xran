@@ -26,6 +26,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Format check
+        run: cargo fmt --all -- --check
+
       - name: Clippy (--all-targets -D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -71,28 +74,107 @@ jobs:
         with:
           use-public-rspm: false
 
-      - name: Windows win.binary build, ingest, and install.packages E2E
+      - name: Windows win.binary build, S0->S5 + signed publish, and install.packages E2E
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $rMinor = (& Rscript.exe -e 'cat(paste0(R.version$major, ".", sub("\\..*$", "", R.version$minor)))').Trim()
           if (-not $rMinor) { throw "Failed to detect R major.minor" }
           $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\winbin_e2e"
-          $pkgSrc = New-Item -ItemType Directory -Force -Path "$work\winprobe.xr\R"
-          Set-Content -Path "$work\winprobe.xr\DESCRIPTION" -Value "Package: winprobe.xr`nVersion: 0.1.0`nTitle: WinProbe`nLicense: MIT`nNeedsCompilation: no"
-          Set-Content -Path "$work\winprobe.xr\NAMESPACE" -Value "export(win_ping)"
-          Set-Content -Path "$work\winprobe.xr\R\ping.R" -Value "win_ping <- function() 42L"
+          $null = New-Item -ItemType Directory -Force -Path "$work\winprobe.xr\R"
+          $null = New-Item -ItemType Directory -Force -Path "$work\winprobe.xr\src"
+          Set-Content -Path "$work\winprobe.xr\DESCRIPTION" -Value "Package: winprobe.xr`nVersion: 0.1.0`nTitle: WinProbe`nLicense: MIT`nNeedsCompilation: yes"
+          Set-Content -Path "$work\winprobe.xr\NAMESPACE" -Value "useDynLib(winprobe.xr, .registration = TRUE)`nexport(win_ping)"
+          Set-Content -Path "$work\winprobe.xr\R\ping.R" -Value "win_ping <- function() .Call(C_win_ping)"
+          Set-Content -Path "$work\winprobe.xr\src\ping.c" -Value @"
+          #include <R.h>
+          #include <Rinternals.h>
+          #include <R_ext/Rdynload.h>
+
+          SEXP win_ping_c(void) {
+              return ScalarInteger(42);
+          }
+
+          static const R_CallMethodDef CallEntries[] = {
+              {"C_win_ping", (DL_FUNC) &win_ping_c, 0},
+              {NULL, NULL, 0}
+          };
+
+          void R_init_winprobe_xr(DllInfo *dll) {
+              R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
+              R_useDynamicSymbols(dll, FALSE);
+          }
+          "@
           Push-Location $work
+          & R.exe CMD build winprobe.xr
+          if ($LASTEXITCODE -ne 0) { throw "R CMD build failed" }
+          $srcTar = Get-ChildItem -Filter "winprobe.xr_*.tar.gz" | Select-Object -First 1
+          if (-not $srcTar) { throw "No .tar.gz produced by R CMD build" }
+
           & R.exe CMD INSTALL --build winprobe.xr
           if ($LASTEXITCODE -ne 0) { throw "R CMD INSTALL --build failed" }
           $zipFile = Get-ChildItem -Filter "winprobe.xr_*.zip" | Select-Object -First 1
           if (-not $zipFile) { throw "No .zip produced by R CMD INSTALL --build" }
+
+          $xranExe = "$env:GITHUB_WORKSPACE\target\release\xran.exe"
+          $keygenOut = & $xranExe keygen
+          if ($LASTEXITCODE -ne 0) { throw "xran keygen failed" }
+          $skHex = ($keygenOut | Where-Object { $_ -match '^secret_key_hex=' }) -replace '^secret_key_hex=', ''
+          $pkHex = ($keygenOut | Where-Object { $_ -match '^public_key_hex=' }) -replace '^public_key_hex=', ''
+
+          $env:XRAN_SUBMIT_TOKEN = "ci-submit-tok"
+          $env:XRAN_AUDITOR_TOKEN = "ci-audit-tok"
+          $env:XRAN_APPROVER_TOKEN = "ci-approve-tok"
+          $env:XRAN_HUMAN_PUBKEY_HEX = $pkHex
+
           $dataDir = "$work\xran_data"
-          & "$env:GITHUB_WORKSPACE\target\release\xran.exe" ingest-win $zipFile.FullName --r-minor $rMinor --data-dir $dataDir
-          if ($LASTEXITCODE -ne 0) { throw "xran ingest-win failed" }
-          $srv = Start-Process -FilePath "$env:GITHUB_WORKSPACE\target\release\xran.exe" -ArgumentList "serve --bind 127.0.0.1:18788 --data-dir `"$dataDir`"" -PassThru -NoNewWindow
+          $srv = Start-Process -FilePath $xranExe -ArgumentList "serve --bind 127.0.0.1:18788 --data-dir `"$dataDir`" --strict-role-tokens" -PassThru -NoNewWindow
           try {
-            Start-Sleep -Seconds 2
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $hz = Invoke-RestMethod -Uri "http://127.0.0.1:18788/healthz" -TimeoutSec 2
+                if ($hz.status -eq "ok") { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $ready) { throw "xran server failed to become healthy" }
+
+            # S0 -> S2 source submission
+            $subResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18788/api/v1/submissions" `
+              -Headers @{ Authorization = "Bearer ci-submit-tok" } `
+              -InFile $srcTar.FullName -ContentType "application/gzip"
+            if ($subResp.state -ne "S2_AUTO_GATED") { throw "Expected S2_AUTO_GATED, got $($subResp.state)" }
+
+            # S3 -> S4 multi-agent audit
+            $auditBody = '{"audits":[{"auditor_id":"ci-a","model_family":"claude","verdict":"approve","summary":"ok"},{"auditor_id":"ci-b","model_family":"gemini","verdict":"approve","summary":"ok"}]}'
+            $s4Resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18788/api/v1/submissions/$($subResp.submission_id)/audit" `
+              -Headers @{ Authorization = "Bearer ci-audit-tok" } `
+              -Body $auditBody -ContentType "application/json"
+            if ($s4Resp.state -ne "S4_AWAITING_HUMAN_ED25519") { throw "Expected S4, got $($s4Resp.state)" }
+
+            # S4 -> S5 Ed25519 approval
+            $sigLine = & $xranExe sign --secret-key-hex $skHex --payload $s4Resp.signing_payload
+            $sigHex = ($sigLine -replace '^signature_hex=', '').Trim()
+            $approveBody = (@{ signer_pubkey_hex = $pkHex; signature_hex = $sigHex } | ConvertTo-Json)
+            $s5Resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18788/api/v1/submissions/$($subResp.submission_id)/approve" `
+              -Headers @{ Authorization = "Bearer ci-approve-tok" } `
+              -Body $approveBody -ContentType "application/json"
+            if ($s5Resp.state -ne "S5_PUBLISHED") { throw "Expected S5_PUBLISHED, got $($s5Resp.state)" }
+
+            # Signed Windows binary publish
+            $zipSha = (Get-FileHash -Path $zipFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $winPayload = "xran-winbin-ed25519-v1:winprobe.xr:0.1.0:${rMinor}:${zipSha}"
+            $winSigLine = & $xranExe sign --secret-key-hex $skHex --payload $winPayload
+            $winSigHex = ($winSigLine -replace '^signature_hex=', '').Trim()
+            $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18788/api/v1/publish/windows/$rMinor" `
+              -Headers @{
+                Authorization = "Bearer ci-approve-tok"
+                "X-XRAN-Signer-Pubkey" = $pkHex
+                "X-XRAN-Ed25519-Sig" = $winSigHex
+              } `
+              -InFile $zipFile.FullName -ContentType "application/zip"
+
             $rLib = New-Item -ItemType Directory -Force -Path "$work\rlib"
             $rLibSlash = ($rLib.FullName -replace '\\','/')
             & Rscript.exe -e "install.packages('winprobe.xr', repos='http://127.0.0.1:18788', type='win.binary', lib='$rLibSlash'); library(winprobe.xr, lib.loc='$rLibSlash'); stopifnot(win_ping() == 42L); cat('WIN_BINARY_E2E_OK\n')"

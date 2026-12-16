@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::dcf::ensure_package_allowed;
-use crate::native_s2::process_s2_native_tarball;
+use crate::native_s2::process_s2_native_tarball_with_options;
 use crate::store::{
-    MAX_PUBLISH_BYTES, RegistryPackageVersion, RegistryStore, inspect_tarball, write_atomic_bytes,
+    MAX_PUBLISH_BYTES, PackageProvenance, RegistryPackageVersion, RegistryStore, inspect_tarball,
+    inspect_tarball_post_s2, write_atomic_bytes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub enum SubmissionState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentAuditRecord {
     pub auditor_id: String,
+    #[serde(default)]
+    pub model_family: String,
     pub verdict: String,
     pub summary: String,
 }
@@ -51,6 +54,10 @@ pub struct SubmissionRecord {
     pub audit_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_xptr_kernels: Vec<String>,
     #[serde(default)]
@@ -116,6 +123,8 @@ impl RegistryStore {
             audits: Vec::new(),
             audit_sha256: None,
             signing_payload: None,
+            signer_pubkey_hex: None,
+            signature_hex: None,
             native_xptr_kernels: Vec::new(),
             s2_native_precompiled: false,
             rejection_reason: None,
@@ -125,9 +134,13 @@ impl RegistryStore {
 
         match inspect_tarball(bytes).and_then(|insp| {
             ensure_package_allowed(&insp.desc.package)?;
-            let nat = process_s2_native_tarball(&insp.desc.package, bytes)?;
+            let nat = process_s2_native_tarball_with_options(
+                &insp.desc.package,
+                bytes,
+                self.allow_uncompiled_s2,
+            )?;
             if let Some(ref rewritten) = nat.rewritten_tarball {
-                let updated = inspect_tarball(rewritten)?;
+                let updated = inspect_tarball_post_s2(rewritten)?;
                 Ok((updated, nat))
             } else {
                 Ok((insp, nat))
@@ -143,6 +156,9 @@ impl RegistryStore {
                     let new_sha = hex::encode(Sha256::digest(&rewritten));
                     let new_rel = format!("quarantine/{new_sha}.tar.gz");
                     write_atomic_bytes(&self.data_dir.join(&new_rel), &rewritten)?;
+                    if new_rel != rec.quarantine_path {
+                        let _ = fs::remove_file(self.data_dir.join(&rec.quarantine_path));
+                    }
                     rec.tarball_sha256 = new_sha;
                     rec.quarantine_path = new_rel;
                 }
@@ -166,11 +182,12 @@ impl RegistryStore {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    pub fn record_multiagent_audit(
+    pub async fn record_multiagent_audit(
         &self,
         submission_id: &str,
         audits: Vec<AgentAuditRecord>,
     ) -> anyhow::Result<SubmissionRecord> {
+        let _guard = self.submissions_lock.lock().await;
         let mut rec = self.load_submission(submission_id)?;
         anyhow::ensure!(
             rec.state == SubmissionState::S2_AUTO_GATED,
@@ -178,6 +195,7 @@ impl RegistryStore {
             rec.state
         );
         let mut approvers = BTreeSet::new();
+        let mut model_families = BTreeSet::new();
         for a in &audits {
             anyhow::ensure!(
                 !a.auditor_id.trim().is_empty(),
@@ -196,12 +214,23 @@ impl RegistryStore {
                 "invalid audit verdict `{}` (expected approve|reject)",
                 a.verdict
             );
+            anyhow::ensure!(
+                !a.model_family.trim().is_empty(),
+                "model_family must not be empty for approving auditor {}",
+                a.auditor_id
+            );
             approvers.insert(a.auditor_id.trim().to_string());
+            model_families.insert(a.model_family.trim().to_ascii_lowercase());
         }
         anyhow::ensure!(
             approvers.len() >= 2,
             "S3 requires >= 2 distinct approving agent auditors (got {})",
             approvers.len()
+        );
+        anyhow::ensure!(
+            model_families.len() >= 2,
+            "S3 requires >= 2 distinct model_family values among approving auditors (got {})",
+            model_families.len()
         );
 
         let audit_json = serde_json::to_string(&audits)?;
@@ -227,6 +256,7 @@ impl RegistryStore {
         trusted_pubkey: &[u8; 32],
         req: &ApproveRequest,
     ) -> anyhow::Result<SubmissionRecord> {
+        let _guard = self.submissions_lock.lock().await;
         let mut rec = self.load_submission(submission_id)?;
         anyhow::ensure!(
             rec.state == SubmissionState::S4_AWAITING_HUMAN_ED25519,
@@ -256,9 +286,28 @@ impl RegistryStore {
             .verify(payload.as_bytes(), &signature)
             .context("FORBIDDEN: Ed25519 signature verification failed")?;
 
-        let tb_bytes = fs::read(self.data_dir.join(&rec.quarantine_path))
-            .context("quarantined tarball missing")?;
-        let published = self.ingest_tarball_bytes(&tb_bytes, None).await?;
+        let quarantine_abs = self.data_dir.join(&rec.quarantine_path);
+        let tb_bytes = fs::read(&quarantine_abs).context("quarantined tarball missing")?;
+        let pk_hex = req.signer_pubkey_hex.trim().to_ascii_lowercase();
+        let sig_hex = req.signature_hex.trim().to_ascii_lowercase();
+        let prov = PackageProvenance {
+            submission_id: Some(rec.submission_id.clone()),
+            audit_sha256: rec.audit_sha256.clone(),
+            signing_payload: rec.signing_payload.clone(),
+            signer_pubkey_hex: Some(pk_hex.clone()),
+            signature_hex: Some(sig_hex.clone()),
+        };
+        let published = self
+            .ingest_tarball_bytes_with_provenance(
+                &tb_bytes,
+                None,
+                Some(prov),
+                rec.s2_native_precompiled,
+            )
+            .await?;
+        let _ = fs::remove_file(&quarantine_abs);
+        rec.signer_pubkey_hex = Some(pk_hex);
+        rec.signature_hex = Some(sig_hex);
         rec.published_entry = Some(published);
         rec.state = SubmissionState::S5_PUBLISHED;
         rec.transitions.push(SubmissionState::S5_PUBLISHED);
