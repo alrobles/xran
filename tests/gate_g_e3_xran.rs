@@ -338,12 +338,12 @@ async fn gate_g_e3_s0_to_s5_ed25519_admission_and_win_zip() {
 }
 
 #[tokio::test]
-async fn gate_g_e3_seeds_all_22_real_packages() {
+async fn gate_g_e3_seeds_all_23_real_packages() {
     let seed_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("seed-packages");
     assert!(seed_dir.is_dir());
     let tmp = tempfile::tempdir().unwrap();
     let store = RegistryStore::open(tmp.path()).unwrap();
     let n = store.seed_from_dir(&seed_dir).await.unwrap();
-    assert_eq!(n, 22, "expected 22 seed packages ingested");
-    assert_eq!(store.verify_store_async().await.unwrap(), 22);
+    assert_eq!(n, 23, "expected 23 seed packages ingested");
+    assert_eq!(store.verify_store_async().await.unwrap(), 23);
 }
